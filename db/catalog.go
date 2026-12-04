@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"minidb/index"
 	"minidb/pageops"
@@ -261,11 +262,26 @@ type Catalog struct {
 }
 
 // Table is a table: its definition, its heap file and its indexes.
+//
+// Def and Indexes change when an index is created. Read them only while
+// holding a lock on the table (DB.LockTable): DDL changes them under an X
+// table lock, which no other table lock is compatible with.
 type Table struct {
 	Def     TableDef
 	Heap    *table.Heap
 	Indexes []*index.Tree
+
+	// id is Def.ID, copied once so that lock keys can be built before the
+	// table lock is held, without reading Def while DDL may be rewriting it.
+	id uint32
+	// dropped is set by DROP TABLE. A transaction can hold a *Table it looked
+	// up before the drop; once it gets its table lock it checks this, so it
+	// does not go on to use the dropped table's pages.
+	dropped atomic.Bool
 }
+
+// ID is the table's id, which never changes.
+func (t *Table) ID() uint32 { return t.id }
 
 // IndexOn returns the index on a column, if there is one.
 func (t *Table) IndexOn(col string) (*index.Tree, IndexDef, bool) {
@@ -324,7 +340,7 @@ func openTable(ctx pageops.Ctx, def TableDef) (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Table{Def: def, Heap: hp}
+	t := &Table{Def: def, Heap: hp, id: def.ID}
 	for _, id := range def.Indexes {
 		t.Indexes = append(t.Indexes, index.Open(ctx.Pool, id.Meta, id.Name))
 	}
@@ -372,7 +388,7 @@ func (c *Catalog) createTable(ctx pageops.Ctx, name string, schema Schema) (*Tab
 		return nil, err
 	}
 	c.nextID++
-	t := &Table{Def: def, Heap: hp}
+	t := &Table{Def: def, Heap: hp, id: def.ID}
 	c.tables[key] = t
 	c.rids[key] = rid
 	return t, nil
@@ -463,7 +479,8 @@ func (c *Catalog) dropTable(ctx pageops.Ctx, name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := strings.ToLower(name)
-	if _, ok := c.tables[key]; !ok {
+	t, ok := c.tables[key]
+	if !ok {
 		return fmt.Errorf("%w: %q", ErrNoSuchTable, name)
 	}
 	rid, ok := c.rids[key]
@@ -472,6 +489,7 @@ func (c *Catalog) dropTable(ctx pageops.Ctx, name string) error {
 			return err
 		}
 	}
+	t.dropped.Store(true)
 	delete(c.tables, key)
 	delete(c.rids, key)
 	return nil

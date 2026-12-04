@@ -251,7 +251,9 @@ func (d *DB) CreateIndex(tableName, idxName, column string, unique bool) (*Table
 		if err != nil {
 			return err
 		}
-		if err := d.txns.Locks().Acquire(t, txn.TableKey(tb.Def.ID), txn.LockExclusive); err != nil {
+		// X, not S: the back-fill must not miss a row inserted while it runs,
+		// and publishing the new tree changes tb.Indexes, which readers use.
+		if err := d.LockTable(t, tb, txn.LockExclusive); err != nil {
 			return err
 		}
 		out, err = d.cat.createIndex(d.ctx(t), tableName, idxName, column, unique)
@@ -267,7 +269,7 @@ func (d *DB) DropTable(name string) error {
 		if err != nil {
 			return err
 		}
-		if err := d.txns.Locks().Acquire(t, txn.TableKey(tb.Def.ID), txn.LockExclusive); err != nil {
+		if err := d.LockTable(t, tb, txn.LockExclusive); err != nil {
 			return err
 		}
 		return d.cat.dropTable(d.ctx(t), name)
@@ -276,6 +278,23 @@ func (d *DB) DropTable(name string) error {
 
 // Table returns a table by name.
 func (d *DB) Table(name string) (*Table, error) { return d.cat.Get(name) }
+
+// LockTable takes a table level lock for t: IS before reading rows, IX before
+// writing them, X for a schema change. The row operations in this package
+// take the intention lock themselves; a caller that reads tb.Def or
+// tb.Indexes first (a query planner, say) takes it up front.
+//
+// It fails with ErrNoSuchTable if the table was dropped while t was waiting,
+// because the *Table the caller holds now points at pages nobody owns.
+func (d *DB) LockTable(t *txn.Txn, tb *Table, mode txn.Mode) error {
+	if err := d.txns.Locks().Acquire(t, txn.TableKey(tb.ID()), mode); err != nil {
+		return err
+	}
+	if tb.dropped.Load() {
+		return fmt.Errorf("%w: %q", ErrNoSuchTable, tb.Def.Name)
+	}
+	return nil
+}
 
 // Checkpoint makes the database state on disk match the log, so that the next
 // recovery has less work to do.

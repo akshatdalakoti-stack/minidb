@@ -13,7 +13,8 @@ import (
 //
 // Every operation follows the same shape:
 //
-//	1. take the right lock (2PL: it is held until commit)
+//	1. take the right locks (2PL: held until commit): an intention lock on
+//	   the table (IS to read, IX to write), then S or X on the row
 //	2. change the heap
 //	3. bring every index on the table back in step
 //
@@ -30,6 +31,9 @@ func (d *DB) Insert(t *txn.Txn, tb *Table, row Row) (storage.RID, error) {
 	if t.Aborting() {
 		return storage.InvalidRID, txn.ErrTxnAborted
 	}
+	if err := d.LockTable(t, tb, txn.LockIntentExclusive); err != nil {
+		return storage.InvalidRID, err
+	}
 	rec, err := row.Encode(tb.Def.Schema)
 	if err != nil {
 		return storage.InvalidRID, err
@@ -42,7 +46,7 @@ func (d *DB) Insert(t *txn.Txn, tb *Table, row Row) (storage.RID, error) {
 	// Lock the row we just created. Nobody else can see it yet (they would
 	// have to find it first), but the lock has to exist so that a reader that
 	// stumbles onto it during a scan waits for our commit.
-	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, rid), txn.LockExclusive); err != nil {
+	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), rid), txn.LockExclusive); err != nil {
 		return storage.InvalidRID, err
 	}
 	for i, tree := range tb.Indexes {
@@ -59,7 +63,10 @@ func (d *DB) Insert(t *txn.Txn, tb *Table, row Row) (storage.RID, error) {
 
 // Get reads one row by RID, taking a shared lock on it.
 func (d *DB) Get(t *txn.Txn, tb *Table, rid storage.RID) (Row, error) {
-	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, rid), txn.LockShared); err != nil {
+	if err := d.LockTable(t, tb, txn.LockIntentShared); err != nil {
+		return nil, err
+	}
+	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), rid), txn.LockShared); err != nil {
 		return nil, err
 	}
 	rec, err := tb.Heap.Get(rid)
@@ -75,7 +82,10 @@ func (d *DB) UpdateRow(t *txn.Txn, tb *Table, rid storage.RID, row Row) (storage
 	if t == nil {
 		return storage.InvalidRID, txn.ErrUnknownTxn
 	}
-	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, rid), txn.LockExclusive); err != nil {
+	if err := d.LockTable(t, tb, txn.LockIntentExclusive); err != nil {
+		return storage.InvalidRID, err
+	}
+	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), rid), txn.LockExclusive); err != nil {
 		return storage.InvalidRID, err
 	}
 	oldRec, err := tb.Heap.Get(rid)
@@ -96,7 +106,7 @@ func (d *DB) UpdateRow(t *txn.Txn, tb *Table, rid storage.RID, row Row) (storage
 		return storage.InvalidRID, err
 	}
 	if newRID != rid {
-		if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, newRID), txn.LockExclusive); err != nil {
+		if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), newRID), txn.LockExclusive); err != nil {
 			return storage.InvalidRID, err
 		}
 	}
@@ -124,7 +134,10 @@ func (d *DB) DeleteRow(t *txn.Txn, tb *Table, rid storage.RID) error {
 	if t == nil {
 		return txn.ErrUnknownTxn
 	}
-	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, rid), txn.LockExclusive); err != nil {
+	if err := d.LockTable(t, tb, txn.LockIntentExclusive); err != nil {
+		return err
+	}
+	if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), rid), txn.LockExclusive); err != nil {
 		return err
 	}
 	rec, err := tb.Heap.Get(rid)
@@ -157,10 +170,13 @@ type ScanRow struct {
 // Scan walks every row of a table, taking a shared lock on each one. fn may
 // return ErrStopScan to finish early.
 func (d *DB) Scan(t *txn.Txn, tb *Table, fn func(ScanRow) error) error {
+	if err := d.LockTable(t, tb, txn.LockIntentShared); err != nil {
+		return err
+	}
 	s := tb.Heap.Scan()
 	for s.Next() {
 		r := s.Row()
-		if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.Def.ID, r.RID), txn.LockShared); err != nil {
+		if err := d.txns.Locks().Acquire(t, txn.RowKey(tb.ID(), r.RID), txn.LockShared); err != nil {
 			return err
 		}
 		row, err := DecodeRow(tb.Def.Schema, r.Record)
@@ -183,6 +199,9 @@ var ErrStopScan = fmt.Errorf("db: stop scan")
 // IndexLookup finds the rows whose indexed column equals v. This is the point
 // of having an index: it turns a full scan into a tree descent.
 func (d *DB) IndexLookup(t *txn.Txn, tb *Table, column string, v Value) ([]ScanRow, error) {
+	if err := d.LockTable(t, tb, txn.LockIntentShared); err != nil {
+		return nil, err
+	}
 	tree, _, ok := tb.IndexOn(column)
 	if !ok {
 		return nil, fmt.Errorf("%w: no index on %s.%s", ErrNoSuchIndex, tb.Def.Name, column)
@@ -207,6 +226,9 @@ func (d *DB) IndexLookup(t *txn.Txn, tb *Table, column string, v Value) ([]ScanR
 // IndexRange scans the rows whose indexed column falls in [lo, hi]. Passing a
 // null bound means "unbounded on that side".
 func (d *DB) IndexRange(t *txn.Txn, tb *Table, column string, lo, hi Value, fn func(ScanRow) error) error {
+	if err := d.LockTable(t, tb, txn.LockIntentShared); err != nil {
+		return err
+	}
 	tree, _, ok := tb.IndexOn(column)
 	if !ok {
 		return fmt.Errorf("%w: no index on %s.%s", ErrNoSuchIndex, tb.Def.Name, column)
