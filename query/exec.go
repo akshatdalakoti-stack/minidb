@@ -54,6 +54,17 @@ func (s *Session) Exec(sql string) (*Result, error) {
 
 // Run executes an already parsed statement.
 func (s *Session) Run(st Statement) (*Result, error) {
+	switch st.(type) {
+	case *CreateTable, *CreateIndex, *DropTable:
+		if s.tx != nil {
+			// A schema change commits in a transaction of its own, so it
+			// cannot be part of this one: ROLLBACK would not undo it. And it
+			// takes an X lock on the table, which would wait on this very
+			// transaction's own locks until the lock timeout.
+			return nil, fmt.Errorf("schema changes cannot run inside a transaction: COMMIT or ROLLBACK first")
+		}
+	}
+
 	switch v := st.(type) {
 	case *Begin:
 		if s.tx != nil {
@@ -116,19 +127,21 @@ func (s *Session) Run(st Statement) (*Result, error) {
 		return &Result{Columns: []string{"table"}, Rows: rows}, nil
 
 	case *Describe:
-		tb, err := s.d.Table(v.Table)
-		if err != nil {
-			return nil, err
-		}
-		var rows [][]db.Value
-		for _, c := range tb.Def.Schema.Columns {
-			idx := ""
-			if _, def, ok := tb.IndexOn(c.Name); ok {
-				idx = def.Name
+		return s.withReadTxn(func(t *txn.Txn) (*Result, error) {
+			tb, err := s.lockedTable(t, v.Table, txn.LockIntentShared)
+			if err != nil {
+				return nil, err
 			}
-			rows = append(rows, []db.Value{db.TextValue(c.Name), db.TextValue(c.Type.String()), db.TextValue(idx)})
-		}
-		return &Result{Columns: []string{"column", "type", "index"}, Rows: rows}, nil
+			var rows [][]db.Value
+			for _, c := range tb.Def.Schema.Columns {
+				idx := ""
+				if _, def, ok := tb.IndexOn(c.Name); ok {
+					idx = def.Name
+				}
+				rows = append(rows, []db.Value{db.TextValue(c.Name), db.TextValue(c.Type.String()), db.TextValue(idx)})
+			}
+			return &Result{Columns: []string{"column", "type", "index"}, Rows: rows}, nil
+		})
 
 	case *ShowStats:
 		return &Result{Message: s.d.Stats().String()}, nil
@@ -140,7 +153,7 @@ func (s *Session) Run(st Statement) (*Result, error) {
 		return &Result{Message: "checkpoint written"}, nil
 
 	case *Explain:
-		return s.explain(v.Stmt)
+		return s.withReadTxn(func(t *txn.Txn) (*Result, error) { return s.explain(t, v.Stmt) })
 
 	case *Insert:
 		return s.withTxn(func(t *txn.Txn) (*Result, error) { return s.insert(t, v) })
@@ -155,6 +168,38 @@ func (s *Session) Run(st Statement) (*Result, error) {
 		return s.withTxn(func(t *txn.Txn) (*Result, error) { return s.delete(t, v) })
 	}
 	return nil, fmt.Errorf("unsupported statement %T", st)
+}
+
+// lockedTable looks a table up and takes a table lock on it before anything
+// reads its definition. The planner decides from tb.Def and tb.Indexes, and
+// CREATE INDEX rewrites both under an X table lock, so planning without a lock
+// would race with it. Row operations take IS or IX themselves; asking for it
+// here first just moves that earlier.
+func (s *Session) lockedTable(t *txn.Txn, name string, mode txn.Mode) (*db.Table, error) {
+	tb, err := s.d.Table(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.d.LockTable(t, tb, mode); err != nil {
+		return nil, err
+	}
+	return tb, nil
+}
+
+// withReadTxn is withTxn for statements that only look: outside an explicit
+// transaction it uses a read-only one, which still takes its table lock but
+// skips the commit record and its fsync.
+func (s *Session) withReadTxn(fn func(*txn.Txn) (*Result, error)) (*Result, error) {
+	if s.tx != nil {
+		return s.withTxn(fn)
+	}
+	var res *Result
+	err := s.d.View(func(t *txn.Txn) error {
+		r, err := fn(t)
+		res = r
+		return err
+	})
+	return res, err
 }
 
 // withTxn runs fn in the session's transaction, or in a fresh autocommit one.
@@ -252,7 +297,7 @@ func choosePlan(tb *db.Table, where []Condition) plan {
 	return p
 }
 
-func (s *Session) explain(st Statement) (*Result, error) {
+func (s *Session) explain(t *txn.Txn, st Statement) (*Result, error) {
 	var tableName string
 	var where []Condition
 	switch v := st.(type) {
@@ -265,7 +310,7 @@ func (s *Session) explain(st Statement) (*Result, error) {
 	default:
 		return &Result{Message: "no plan: this statement does not read rows"}, nil
 	}
-	tb, err := s.d.Table(tableName)
+	tb, err := s.lockedTable(t, tableName, txn.LockIntentShared)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +458,7 @@ func matches(tb *db.Table, row db.Row, where []Condition) (bool, error) {
 }
 
 func (s *Session) query(t *txn.Txn, st *Select) (*Result, error) {
-	tb, err := s.d.Table(st.Table)
+	tb, err := s.lockedTable(t, st.Table, txn.LockIntentShared)
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +514,7 @@ func (s *Session) query(t *txn.Txn, st *Select) (*Result, error) {
 }
 
 func (s *Session) insert(t *txn.Txn, st *Insert) (*Result, error) {
-	tb, err := s.d.Table(st.Table)
+	tb, err := s.lockedTable(t, st.Table, txn.LockIntentExclusive)
 	if err != nil {
 		return nil, err
 	}
@@ -535,7 +580,7 @@ func coerce(col db.Column, v db.Value) (db.Value, error) {
 }
 
 func (s *Session) update(t *txn.Txn, st *Update) (*Result, error) {
-	tb, err := s.d.Table(st.Table)
+	tb, err := s.lockedTable(t, st.Table, txn.LockIntentExclusive)
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +617,7 @@ func (s *Session) update(t *txn.Txn, st *Update) (*Result, error) {
 }
 
 func (s *Session) delete(t *txn.Txn, st *Delete) (*Result, error) {
-	tb, err := s.d.Table(st.Table)
+	tb, err := s.lockedTable(t, st.Table, txn.LockIntentExclusive)
 	if err != nil {
 		return nil, err
 	}
