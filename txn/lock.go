@@ -38,25 +38,100 @@ var (
 )
 
 // Mode is a lock mode.
+//
+// Rows are only ever locked S or X. Tables use all five modes, which is
+// multi-granularity locking: before a transaction locks a row it takes an
+// intention lock on the row's table, announcing "I hold (or will hold) locks
+// on rows in here". A schema change takes X on the table, and X conflicts with
+// every intention, so it waits for every transaction that is reading or
+// writing rows in the table, and they in turn wait for it. Without the
+// intentions, a table X lock and a row X lock never meet in the lock table,
+// and DDL walks straight past uncommitted writers.
 type Mode uint8
 
 const (
-	// LockShared allows concurrent readers.
+	// LockShared allows concurrent readers. On a table it means "I read the
+	// whole table".
 	LockShared Mode = iota
-	// LockExclusive allows exactly one holder and blocks readers.
+	// LockExclusive allows exactly one holder and blocks everyone else.
 	LockExclusive
+	// LockIntentShared (IS) on a table: I will take S locks on some rows.
+	LockIntentShared
+	// LockIntentExclusive (IX) on a table: I will take X locks on some rows.
+	LockIntentExclusive
+	// LockSharedIntentExclusive (SIX) is S and IX together: I read the whole
+	// table and write some of its rows.
+	LockSharedIntentExclusive
 )
 
 func (m Mode) String() string {
-	if m == LockShared {
+	switch m {
+	case LockShared:
 		return "S"
+	case LockExclusive:
+		return "X"
+	case LockIntentShared:
+		return "IS"
+	case LockIntentExclusive:
+		return "IX"
+	case LockSharedIntentExclusive:
+		return "SIX"
 	}
-	return "X"
+	return fmt.Sprintf("Mode(%d)", uint8(m))
+}
+
+// compatibility is the standard multi-granularity matrix: compatibility[a][b]
+// says whether one transaction may hold a while another holds b.
+//
+//	      IS  IX  S   SIX X
+//	IS    y   y   y   y   n
+//	IX    y   y   n   n   n
+//	S     y   n   y   n   n
+//	SIX   y   n   n   n   n
+//	X     n   n   n   n   n
+var compatibility = [5][5]bool{
+	LockShared:                {LockShared: true, LockIntentShared: true},
+	LockExclusive:             {},
+	LockIntentShared:          {LockShared: true, LockIntentShared: true, LockIntentExclusive: true, LockSharedIntentExclusive: true},
+	LockIntentExclusive:       {LockIntentShared: true, LockIntentExclusive: true},
+	LockSharedIntentExclusive: {LockIntentShared: true},
 }
 
 // compatible reports whether two modes can be held at the same time by
 // different transactions.
-func compatible(a, b Mode) bool { return a == LockShared && b == LockShared }
+func compatible(a, b Mode) bool { return compatibility[a][b] }
+
+// covers reports whether holding `held` already grants everything `want` does.
+func covers(held, want Mode) bool {
+	if held == want || held == LockExclusive {
+		return true
+	}
+	switch want {
+	case LockIntentShared:
+		return true // every mode lets you read rows below it
+	case LockIntentExclusive, LockShared:
+		return held == LockSharedIntentExclusive
+	}
+	return false
+}
+
+// supremum is the weakest mode that grants everything both a and b grant. It
+// is what a transaction ends up holding when it asks for b while holding a.
+// IX plus S is the interesting case: neither covers the other, and the answer
+// is SIX rather than X, so other transactions can still read single rows.
+func supremum(a, b Mode) Mode {
+	switch {
+	case covers(a, b):
+		return a
+	case covers(b, a):
+		return b
+	}
+	// The only incomparable pair below X is {IX, S}; their join is SIX.
+	if (a == LockIntentExclusive && b == LockShared) || (a == LockShared && b == LockIntentExclusive) {
+		return LockSharedIntentExclusive
+	}
+	return LockExclusive
+}
 
 // Kind distinguishes the objects that can be locked.
 type Kind uint8
@@ -149,22 +224,26 @@ func (lm *LockManager) Acquire(t *Txn, key Key, mode Mode) error {
 	}
 	// Already hold something on this key?
 	if held, ok := t.heldMode(key); ok {
-		if held == LockExclusive || mode == LockShared {
+		want := supremum(held, mode)
+		if want == held {
 			lm.mu.Unlock()
 			return nil // already strong enough
 		}
-		// S -> X upgrade.
+		// Upgrade, e.g. S -> X, IS -> IX, or IX + S -> SIX.
 		e := lm.table[key]
-		for id := range e.holders {
-			if id != t.ID() {
-				// Somebody else holds S. Wait for them the same way a fresh
-				// request would, but keep our S lock (that is what makes
-				// upgrades deadlock-prone, hence the detection below).
-				return lm.waitFor(t, key, LockExclusive, e)
+		for id, hm := range e.holders {
+			if id != t.ID() && !compatible(hm, want) {
+				// Somebody else holds a conflicting mode. Wait for them the
+				// same way a fresh request would, but keep what we already
+				// hold (that is what makes upgrades deadlock-prone, hence the
+				// detection below). Upgrades do not queue behind waiters: they
+				// already hold the lock, and making them wait for a request
+				// that is itself waiting for them would be a deadlock.
+				return lm.waitFor(t, key, want, e)
 			}
 		}
-		e.holders[t.ID()] = LockExclusive
-		t.recordLock(key, LockExclusive)
+		e.holders[t.ID()] = want
+		t.recordLock(key, want)
 		lm.mu.Unlock()
 		return nil
 	}
@@ -194,15 +273,14 @@ func (lm *LockManager) grantable(e *lockEntry, id ID, mode Mode) bool {
 			return false
 		}
 	}
-	if len(e.waiters) > 0 && mode == LockShared {
-		// Only jump the queue if every waiter is also a reader.
-		for _, w := range e.waiters {
-			if w.mode == LockExclusive {
-				return false
-			}
+	// Only jump the queue if the request gets along with everyone already
+	// waiting. Otherwise a stream of readers could starve a queued writer.
+	for _, w := range e.waiters {
+		if !compatible(w.mode, mode) {
+			return false
 		}
 	}
-	return len(e.waiters) == 0 || mode == LockShared
+	return true
 }
 
 // waitFor enqueues the request and blocks. Called with lm.mu held; it always
@@ -244,10 +322,13 @@ func (lm *LockManager) waitFor(t *Txn, key Key, mode Mode, e *lockEntry) error {
 	}
 }
 
+// removeWaiter takes w out of the queue. Whoever was queued behind it may
+// now be grantable, so the queue is looked at again.
 func (lm *LockManager) removeWaiter(e *lockEntry, w *waiter) {
 	for i, x := range e.waiters {
 		if x == w {
 			e.waiters = append(e.waiters[:i], e.waiters[i+1:]...)
+			lm.grantWaitersLocked(e)
 			return
 		}
 	}
@@ -267,11 +348,11 @@ func (lm *LockManager) abortVictimLocked(victim ID) {
 	if e == nil {
 		return
 	}
-	for i, w := range e.waiters {
+	for _, w := range e.waiters {
 		if w.txn.ID() == victim {
-			e.waiters = append(e.waiters[:i], e.waiters[i+1:]...)
 			delete(lm.waitingOn, victim)
 			w.ch <- ErrDeadlock
+			lm.removeWaiter(e, w)
 			return
 		}
 	}
@@ -294,10 +375,25 @@ func (lm *LockManager) detectDeadlock(from ID) ID {
 		stack[id] = true
 		if key, waiting := lm.waitingOn[id]; waiting {
 			if e := lm.table[key]; e != nil {
+				// id is held up by holders whose mode conflicts with the one
+				// it asked for, and by conflicting requests queued ahead of it
+				// (grants go in FIFO order). Compatible holders are not in the
+				// way: with intention locks most holders of a table lock get
+				// along, and counting them would report deadlocks that are
+				// not there.
+				waitMode := waitingMode(e, id)
 				holders := make([]ID, 0, len(e.holders))
-				for h := range e.holders {
-					if h != id {
+				for h, hm := range e.holders {
+					if h != id && !compatible(hm, waitMode) {
 						holders = append(holders, h)
+					}
+				}
+				for _, w := range e.waiters {
+					if w.txn.ID() == id {
+						break
+					}
+					if !compatible(w.mode, waitMode) {
+						holders = append(holders, w.txn.ID())
 					}
 				}
 				sort.Slice(holders, func(i, j int) bool { return holders[i] < holders[j] })
@@ -328,6 +424,18 @@ func (lm *LockManager) detectDeadlock(from ID) ID {
 		}
 	}
 	return victim
+}
+
+// waitingMode is the mode transaction id is queued for on e. If it is somehow
+// not in the queue, X is the safe answer: it conflicts with every holder, so
+// no real wait-for edge is missed.
+func waitingMode(e *lockEntry, id ID) Mode {
+	for _, w := range e.waiters {
+		if w.txn.ID() == id {
+			return w.mode
+		}
+	}
+	return LockExclusive
 }
 
 // Release drops one lock. Normal code never calls this directly - strict 2PL
