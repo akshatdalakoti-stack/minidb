@@ -288,12 +288,53 @@ uncommitted value before the rollback gets its turn. What falls out is close to
 serializable for the operations supported, except for phantoms, since there are
 no range locks.
 
+Locks come at two levels: rows and tables. Rows are only ever locked S or X.
+Before a transaction locks a row it takes an intention lock on the row's
+table: IS before reading, IX before writing. A schema change takes X on the
+table. X conflicts with every intention lock, so CREATE INDEX and DROP TABLE
+wait for every transaction that is working inside the table, and new ones wait
+for them. This is the standard multi-granularity scheme, with SIX (S plus IX)
+for a transaction that reads the whole table and writes some of it.
+
+This came out of a bug. Before it, row operations only locked rows and DDL only
+locked the table, and those two locks never meet in the lock table. CREATE
+INDEX scanned the heap to back-fill the new tree while inserts kept going, and
+any row that landed behind the scan but before the tree was published never
+got an index entry. A test inserting from one goroutine while building an index
+found about 1 in 100 rows missing from the index. DROP TABLE had the same hole:
+it would drop a table out from under a transaction with uncommitted rows in it.
+
+Taking the table lock is also what makes reading a table's definition safe.
+CREATE INDEX rewrites tb.Def and tb.Indexes while it holds X, so anything that
+reads them, the query planner included, holds at least IS first. A transaction
+that looked a table up before it was dropped finds out when it gets its lock,
+and gets ErrNoSuchTable instead of a pointer into pages nobody owns.
+
+The price is one more lock request per transaction per table, and it is not
+free. Every transaction that touches a table adds itself to that table's one
+lock entry and takes itself out again at commit, under the lock manager's
+single mutex. Single threaded inserts and lookups did not move, but the
+12 goroutine read benchmark went from about 4.3 to 5.7 µs a read. The known
+way out is what Postgres calls fast path locking: weak table locks (IS, IX)
+are kept per transaction instead of in the shared table, and only a strong
+request (S, SIX, X) has to go and collect them. Not done here.
+
+CREATE INDEX takes X, not S. S would let readers keep going during the
+back-fill, but publishing the new tree changes tb.Indexes, which readers use,
+and doing it properly needs a short X at the end anyway.
+
 Deadlocks are detected, not prevented. When a transaction is about to block,
 its edges go into a wait-for graph and a DFS looks for a cycle. If there is
 one, the youngest transaction in the cycle is aborted, because it has done the
 least work, and picking by age means something always makes progress instead of
 everyone retrying forever. Building the graph only when somebody blocks costs
-nothing in the normal case where nobody does. A lock timeout sits behind the
+nothing in the normal case where nobody does. An edge goes to every holder whose
+mode conflicts with the request, and to every conflicting request queued ahead
+of it, because grants go in FIFO order. The queue edges matter: a transaction
+asking for IX behind a waiting CREATE INDEX is stuck behind the CREATE INDEX,
+even though it gets along with everyone who holds the lock. Leaving them out
+turned one test's deadlock into a lock timeout. When a victim leaves the queue,
+the queue is looked at again, since whoever was behind it may now go. A lock timeout sits behind the
 detector as a backstop.
 
 Transaction state and rollback live in different packages. txn owns ids,
@@ -312,7 +353,8 @@ From the bottom up:
 | pool | one mutex | the frame table, free list and replacer |
 | heap | one mutex | the tail pointer and free space hints, held across a file grow so two writers cannot orphan each other's page |
 | index | one RWMutex per tree | the shape of the tree |
-| rows | the lock manager, 2PL | isolation between transactions |
+| tables | the lock manager, IS/IX/S/SIX/X | schema changes against transactions working in the table |
+| rows | the lock manager, 2PL, S/X | isolation between transactions |
 
 Two rules keep this from deadlocking: never take a frame lock while holding the
 pool mutex, and never take the heap mutex while holding a frame lock.

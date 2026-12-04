@@ -75,8 +75,9 @@ one actually does a job in the code.
 | CRC32C checksum | [storage/page.go:150](storage/page.go#L150) | catches bit rot and half written pages | O(page size) |
 | Append-only log | [wal/manager.go:164](wal/manager.go#L164) | an LSN is a byte offset, so finding a record is one seek | O(1) to find |
 | Backward linked list (PrevLSN) | [db/recovery.go:304](db/recovery.go#L304) | undo walks one transaction's changes backwards | O(records it wrote) |
-| Graph + DFS cycle check | [txn/lock.go:286](txn/lock.go#L286) | finds deadlocks in the wait-for graph and kills the youngest | O(V + E) |
-| Order-preserving encoding | [db/catalog.go:194](db/catalog.go#L194) | ints stored big endian with the sign bit flipped, so a plain byte compare sorts them right, negatives too | O(1) |
+| Graph + DFS cycle check | [txn/lock.go:364](txn/lock.go#L364) | finds deadlocks in the wait-for graph and kills the youngest | O(V + E) |
+| Compatibility matrix + join of two modes | [txn/lock.go:92](txn/lock.go#L92) | intention locks: rows take S or X, their table takes IS or IX first, so CREATE INDEX and DROP TABLE (X on the table) wait for every transaction working inside it | O(1) per check |
+| Order-preserving encoding | [db/catalog.go:195](db/catalog.go#L195) | ints stored big endian with the sign bit flipped, so a plain byte compare sorts them right, negatives too | O(1) |
 | Lexer + recursive descent parser | [query/parser.go:238](query/parser.go#L238) | turns SQL text into a statement | O(tokens) |
 | Random tests against a model | [storage/storage_test.go:263](storage/storage_test.go#L263), [index/btree_test.go:485](index/btree_test.go#L485) | 20,000 random page ops checked against a Go map, 6,000 tree inserts and deletes checked against a model | |
 
@@ -130,6 +131,10 @@ What it can't do, said plainly:
   a time.
 - **A crash in the middle of a B+tree split** can leave that index needing a
   rebuild. The table data itself is always fine.
+- **Schema changes don't take part in transactions.** CREATE TABLE, CREATE
+  INDEX and DROP TABLE each commit on their own, so inside `BEGIN` they are
+  refused. They do wait for every transaction working in the table, and
+  everyone else waits for them.
 - **No phantom protection.** Run the same range query twice in one
   transaction and you can see rows someone else just added.
 - **Freed pages are never reused.** Pages emptied by a merge or a dropped

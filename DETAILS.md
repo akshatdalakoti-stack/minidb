@@ -42,7 +42,7 @@ possible moment.
 | heap table: insert, get, update, delete, scan | [`table/heap.go`](table/heap.go) |
 | write ahead log: records, LSNs, group commit, torn tail handling | [`wal/`](wal/), [`pageops/`](pageops/) |
 | crash recovery: analysis, redo, undo, compensation records, checkpoints | [`db/recovery.go`](db/recovery.go) |
-| transactions: begin/commit/abort, strict 2PL, deadlock detection | [`txn/`](txn/) |
+| transactions: begin/commit/abort, strict 2PL, IS/IX/S/SIX/X table locks, deadlock detection | [`txn/`](txn/) |
 | query layer: lexer, parser, planner, executor | [`query/`](query/) |
 
 Why things are built this way, plus a table of what happens when the process
@@ -167,6 +167,12 @@ find storage engine bugs:
 - concurrency tests. 100 plus goroutines inserting, updating and reading at the
   same time under `-race`, then checking no pins leaked and no row went
   missing.
+- DDL against running transactions. CREATE INDEX while another goroutine keeps
+  inserting must index every row, DROP TABLE must wait for a transaction with
+  uncommitted rows in the table, and a transaction holding a `*Table` from
+  before a drop must get ErrNoSuchTable instead of writing into dead pages.
+  The first of these lost about 1% of the index entries before table
+  intention locks went in.
 - one long end to end test, `TestEndToEndDefinitionOfDone`: open, create,
   insert 100,000 rows, build an index on them, do point lookups, range scans,
   updates and deletes, commit, crash, restart, recover, check everything.
